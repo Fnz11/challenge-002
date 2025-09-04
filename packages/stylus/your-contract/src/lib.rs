@@ -19,197 +19,139 @@ use alloc::vec::Vec;
 
 /// Import items from the SDK. The prelude contains common traits and macros.
 use stylus_sdk::{
-    alloy_primitives::{Address, U256},
+    alloy_primitives::{ Address, U256 },
     alloy_sol_types::sol,
     prelude::*,
     stylus_core::log,
+    call::Call,
+    evm,
+    msg,
 };
 
-/// Import OpenZeppelin Ownable functionality
-use openzeppelin_stylus::access::ownable::{self, IOwnable, Ownable};
+// 🔐 Constants
+const MAX_RECIPIENTS: u64 = 100;
+const MIN_AMOUNT: U256 = U256::from_limbs([1, 0, 0, 0]); // prevent dust attacks
 
-/// Error types for the contract
-#[derive(SolidityError, Debug)]
-pub enum Error {
-    UnauthorizedAccount(ownable::OwnableUnauthorizedAccount),
-    InvalidOwner(ownable::OwnableInvalidOwner),
+#[derive(Debug)]
+struct MultiSendInput {
+    token: Address,
+    recipients: Vec<Address>,
+    amounts: Vec<U256>,
 }
 
-impl From<ownable::Error> for Error {
-    fn from(value: ownable::Error) -> Self {
-        match value {
-            ownable::Error::UnauthorizedAccount(e) => Error::UnauthorizedAccount(e),
-            ownable::Error::InvalidOwner(e) => Error::InvalidOwner(e),
-        }
+#[derive(SolEvent, Debug)]
+#[sol(
+    r"event BatchSent(address indexed sender, address token, address[] recipients, uint256[] amounts, uint256 total)"
+)]
+pub struct BatchSent {
+    sender: Address,
+    token: Address,
+    recipients: Vec<Address>,
+    amounts: Vec<U256>,
+    total: U256,
+}
+
+fn panic(msg: &str) -> ! {
+    evm::revert(msg.as_bytes());
+}
+
+// ✅ Safe transfer via ERC20 `transfer`
+fn safe_transfer(token: Address, to: Address, amount: U256) -> bool {
+    // Zero check
+    if to.is_zero() || amount.is_zero() {
+        return false;
+    }
+
+    // ABI encode: transfer(address,uint256)
+    let mut calldata = Vec::new();
+    calldata.extend_from_slice(&[0xa9, 0x05, 0x9c, 0xbb]);
+    calldata.extend_from_slice(&to.as_bytes());
+    calldata.extend_from_slice(&amount.to_be_bytes::<32>());
+
+    let call = Call::new().gas_limit(100_000);
+    match call.call(token, &calldata) {
+        Ok(return_data) => !return_data.is_empty(),
+        Err(_) => false,
     }
 }
 
-// Define the GreetingChange event
-sol! {
-    event GreetingChange(address indexed greetingSetter, string newGreeting, bool premium, uint256 value);
-}
+#[entrypoint]
+pub fn handle() -> Result<Vec<u8>, Vec<u8>> {
+    let sender = msg::sender();
+    let input_data = msg::load();
 
-// Define persistent storage using the Solidity ABI.
-// `YourContract` will be the entrypoint.
-sol_storage! {
-    #[entrypoint]
-    pub struct YourContract {
-        Ownable ownable;
-        string greeting;
-        bool premium;
-        uint256 total_counter;
-        mapping(address => uint256) user_greeting_counter;
-    }
-}
-
-/// Declare that `YourContract` is a contract with the following external methods.
-#[public]
-#[implements(IOwnable<Error = Error>)]
-impl YourContract {
-    #[constructor]
-    pub fn constructor(&mut self, initial_owner: Address) -> Result<(), Error> {
-        // Initialize Ownable with the initial owner using OpenZeppelin pattern
-        self.ownable.constructor(initial_owner)?;
-        self.greeting.set_str("Building Unstoppable Apps!!!");
-        self.premium.set(false);
-        self.total_counter.set(U256::ZERO);
-        Ok(())
+    if input_data.len() < 52 {
+        panic("Input data too short");
     }
 
-    /// Gets the current greeting
-    pub fn greeting(&self) -> String {
-        self.greeting.get_string()
-    }
+    let token = Address::from_slice(&input_data[0..20]);
+    let num_recipients = match U256::from_be_slice(&input_data[20..52]).try_into() {
+        Ok(n) if n > 0 && n < MAX_RECIPIENTS => n,
+        _ => panic("Invalid number of recipients"),
+    };
 
-    /// Gets the premium status
-    pub fn premium(&self) -> bool {
-        self.premium.get()
-    }
+    let mut offset = 52;
+    let mut recipients = Vec::with_capacity(num_recipients as usize);
+    let mut amounts = Vec::with_capacity(num_recipients as usize);
+    let mut total = U256::ZERO;
 
-    /// Gets the total counter
-    pub fn total_counter(&self) -> U256 {
-        self.total_counter.get()
-    }
-
-    /// Gets the user greeting counter for a specific address
-    pub fn user_greeting_counter(&self, user: Address) -> U256 {
-        self.user_greeting_counter.get(user)
-    }
-
-    /// Function that allows anyone to change the state variable "greeting" of the contract and increase the counters
-    #[payable]
-    pub fn set_greeting(&mut self, new_greeting: String) {
-        // Change state variables
-        self.greeting.set_str(&new_greeting);
-
-        // Increment counters
-        let current_total = self.total_counter.get();
-        self.total_counter.set(current_total + U256::from(1));
-
-        let sender: Address = self.vm().msg_sender();
-        let current_user_count = self.user_greeting_counter.get(sender);
-        self.user_greeting_counter
-            .insert(sender, current_user_count + U256::from(1));
-
-        // Set premium based on msg.value
-        let msg_value = self.vm().msg_value();
-        let is_premium = msg_value > U256::ZERO;
-        self.premium.set(is_premium);
-
-        // Emit the event
-        log(
-            self.vm(),
-            GreetingChange {
-                greetingSetter: sender,
-                newGreeting: new_greeting,
-                premium: is_premium,
-                value: msg_value,
-            },
-        );
-    }
-
-    /// Function that allows the owner to withdraw all the Ether in the contract
-    /// The function can only be called by the owner of the contract
-    pub fn withdraw(&mut self) -> Result<(), Error> {
-        // Check if caller is owner using OpenZeppelin's only_owner
-        self.ownable.only_owner()?;
-
-        // Get contract balance and transfer to owner using transfer_eth
-        let balance = self.vm().balance(self.vm().contract_address());
-        if balance > U256::ZERO {
-            let owner = self.ownable.owner();
-            let _ = self.vm().transfer_eth(owner, balance);
+    for _ in 0..num_recipients {
+        if offset + 52 > input_data.len() {
+            panic("Malformed input data");
         }
 
-        Ok(())
+        let addr = Address::from_slice(&input_data[offset..offset + 20]);
+        let amt = U256::from_be_slice(&input_data[offset + 20..offset + 52]);
+
+        // 🔐 Safety Check
+        if addr.is_zero() {
+            panic("Zero address in recipients");
+        }
+        if amt < MIN_AMOUNT && amt > U256::ZERO {
+            panic("Amount below minimum");
+        }
+        if amt.is_zero() {
+            panic("Zero amount in recipients");
+        }
+
+        recipients.push(addr);
+        amounts.push(amt);
+        total += amt;
+        offset += 52;
     }
 
-    /// Allow contract to receive ETH (equivalent to receive() function)
-    #[payable]
-    pub fn receive_ether(&self) {
-        // This function allows the contract to receive ETH
-        // The #[payable] attribute allows it to accept value
+    for (i, (&recipient, &amount)) in recipients.iter().zip(amounts.iter()).enumerate() {
+        if !safe_transfer(token, recipient, amount) {
+            panic(&format!("Transfer failed to {}", &recipient));
+        }
     }
+
+    let event = BatchSent {
+        sender,
+        token,
+        recipients,
+        amounts,
+        total,
+    };
+    evm::log(&event);
+
+    Ok(b"OK".to_vec())
 }
 
-/// Implementation of the IOwnable interface
-#[public]
-impl IOwnable for YourContract {
-    type Error = Error;
-
-    fn owner(&self) -> Address {
-        self.ownable.owner()
-    }
-
-    fn transfer_ownership(&mut self, new_owner: Address) -> Result<(), Self::Error> {
-        Ok(self.ownable.transfer_ownership(new_owner)?)
-    }
-
-    fn renounce_ownership(&mut self) -> Result<(), Self::Error> {
-        Ok(self.ownable.renounce_ownership()?)
-    }
-}
-
-#[cfg(test)]
-mod test {
+#[cfg(all(target_arch = "wasm32", not(test)))]
+mod wasm_entry_point {
     use super::*;
-    use stylus_sdk::testing::*;
 
     #[no_mangle]
-    pub unsafe extern "C" fn emit_log(_pointer: *const u8, _len: usize, _: usize) {}
-    #[no_mangle]
-    pub unsafe extern "C" fn msg_sender(_sender: *mut u8) {}
-
-    #[test]
-    fn test_your_contract() {
-        let vm = TestVM::default();
-        let mut contract = YourContract::from(&vm);
-
-        // Test initialization
-        let owner_addr = Address::from([1u8; 20]);
-        let _ = contract.constructor(owner_addr);
-
-        assert_eq!(contract.owner(), owner_addr);
-        assert_eq!(contract.greeting(), "Building Unstoppable Apps!!!");
-        assert_eq!(contract.premium(), false);
-        assert_eq!(contract.total_counter(), U256::ZERO);
-
-        // Test setting greeting without payment
-        contract.set_greeting("Hello World".to_string());
-        assert_eq!(contract.greeting(), "Hello World");
-        assert_eq!(contract.premium(), false);
-        assert_eq!(contract.total_counter(), U256::from(1));
-
-        // Test user greeting counter
-        let sender = vm.msg_sender();
-        assert_eq!(contract.user_greeting_counter(sender), U256::from(1));
-
-        // Test setting greeting with payment
-        vm.set_value(U256::from(100));
-        contract.set_greeting("Premium Hello".to_string());
-        assert_eq!(contract.greeting(), "Premium Hello");
-        assert_eq!(contract.premium(), true);
-        assert_eq!(contract.total_counter(), U256::from(2));
-        assert_eq!(contract.user_greeting_counter(sender), U256::from(2));
+    extern "C" fn call() {
+        std::panic::set_hook(Box::new(|_| {}));
+        match super::handle() {
+            Ok(output) => msg::reply(&output, 0),
+            Err(revert) => msg::revert(&revert),
+        }
     }
+
+    #[no_mangle]
+    extern "C" fn deploy() {}
 }
+
