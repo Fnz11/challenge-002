@@ -1,157 +1,151 @@
-//!
-//! YourContract in Stylus Rust
-//!
-//! A smart contract that allows changing a state variable of the contract and tracking the changes
-//! It also allows the owner to withdraw the Ether in the contract
-//!
-//! This is the Stylus Rust equivalent of the Solidity YourContract.
-//!
-
-// Allow `cargo stylus export-abi` to generate a main function.
 #![cfg_attr(not(any(test, feature = "export-abi")), no_main)]
 #![cfg_attr(not(any(test, feature = "export-abi")), no_std)]
 
 #[macro_use]
 extern crate alloc;
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Import items from the SDK. The prelude contains common traits and macros.
 use stylus_sdk::{
     alloy_primitives::{ Address, U256 },
     alloy_sol_types::sol,
     prelude::*,
-    stylus_core::log,
-    call::Call,
-    evm,
-    msg,
 };
 
-// 🔐 Constants
-const MAX_RECIPIENTS: u64 = 100;
-const MIN_AMOUNT: U256 = U256::from_limbs([1, 0, 0, 0]); // prevent dust attacks
-
-#[derive(Debug)]
-struct MultiSendInput {
-    token: Address,
-    recipients: Vec<Address>,
-    amounts: Vec<U256>,
+// Define event
+sol! {
+    event BatchSent(address indexed sender, address indexed token, address[] recipients, uint256[] amounts, uint256 total);
 }
 
-#[derive(SolEvent, Debug)]
-#[sol(
-    r"event BatchSent(address indexed sender, address token, address[] recipients, uint256[] amounts, uint256 total)"
-)]
-pub struct BatchSent {
-    sender: Address,
-    token: Address,
-    recipients: Vec<Address>,
-    amounts: Vec<U256>,
-    total: U256,
+// Required storage
+sol_storage! {
+    #[entrypoint]
+    pub struct MultiSender {}
 }
 
-fn panic(msg: &str) -> ! {
-    evm::revert(msg.as_bytes());
+#[public]
+impl MultiSender {
+    pub fn transfer_batch(
+        &mut self,
+        token: Address,
+        recipients: Vec<Address>,
+        amounts: Vec<U256>
+    ) -> Result<(), Vec<u8>> {
+        if recipients.is_empty() {
+            return Err(b"No recipients".to_vec());
+        }
+        if recipients.len() != amounts.len() {
+            return Err(b"Length mismatch".to_vec());
+        }
+        if recipients.len() > 100 {
+            return Err(b"Too many recipients".to_vec());
+        }
+
+        let mut total = U256::ZERO;
+        let sender = self.vm().msg_sender();
+
+        for (i, (&recipient, &amount)) in recipients.iter().zip(amounts.iter()).enumerate() {
+            if recipient.is_zero() {
+                return Err(format!("Zero address at {}", i).into());
+            }
+            if amount.is_zero() {
+                return Err(format!("Zero amount at {}", i).into());
+            }
+
+            // ABI encode transferFrom(from, to, amount)
+            let mut calldata = Vec::new();
+            calldata.extend_from_slice(&[0x23, 0xb8, 0x72, 0xdd]); // transferFrom selector (correct one)
+            // from address (sender) - padded to 32 bytes
+            calldata.extend_from_slice(&[0u8; 12]);
+            calldata.extend_from_slice(sender.as_slice());
+            // to address (recipient) - padded to 32 bytes
+            calldata.extend_from_slice(&[0u8; 12]);
+            calldata.extend_from_slice(recipient.as_slice());
+            // amount - 32 bytes
+            calldata.extend_from_slice(&amount.to_be_bytes::<32>());
+
+            // Make external call using direct method to avoid borrowing issues
+            // We'll use unsafe raw call approach to make the transferFrom call
+            let vm = self.vm();
+            let mut return_size = 0usize;
+            
+            let call_result = unsafe {
+                vm.call_contract(
+                    token.as_ptr(),
+                    calldata.as_ptr(),
+                    calldata.len(),
+                    core::ptr::null_mut(),
+                    0u64,
+                    &mut return_size,
+                )
+            };
+
+            // Check if call succeeded
+            if call_result != 0 {
+                return Err(format!("Transfer to {} failed with code {}", recipient, call_result).into());
+            }
+
+            // If there's return data, check it indicates success
+            if return_size > 0 {
+                let mut return_data = vec![0u8; return_size];
+                unsafe {
+                    vm.call_contract(
+                        token.as_ptr(),
+                        calldata.as_ptr(),
+                        calldata.len(),
+                        return_data.as_mut_ptr(),
+                        return_size as u64,
+                        &mut return_size,
+                    );
+                }
+                
+                // Check return data indicates success (32 bytes with last byte = 1)
+                if return_data.len() == 32 {
+                    let success = return_data.iter().take(31).all(|&b| b == 0) && return_data[31] == 1;
+                    if !success {
+                        return Err(format!("Transfer to {} returned false", recipient).into());
+                    }
+                }
+            }
+
+            total += amount;
+        }
+
+        // Emit event using the proper log function
+        log(self.vm(), BatchSent {
+            sender,
+            token,
+            recipients,
+            amounts,
+            total,
+        });
+
+        Ok(())
+    }
 }
 
-// ✅ Safe transfer via ERC20 `transfer`
-fn safe_transfer(token: Address, to: Address, amount: U256) -> bool {
-    // Zero check
-    if to.is_zero() || amount.is_zero() {
-        return false;
-    }
+// Add pack trait
+trait Pack {
+    fn pack(&self) -> Vec<u8>;
+}
 
-    // ABI encode: transfer(address,uint256)
-    let mut calldata = Vec::new();
-    calldata.extend_from_slice(&[0xa9, 0x05, 0x9c, 0xbb]);
-    calldata.extend_from_slice(&to.as_bytes());
-    calldata.extend_from_slice(&amount.to_be_bytes::<32>());
-
-    let call = Call::new().gas_limit(100_000);
-    match call.call(token, &calldata) {
-        Ok(return_data) => !return_data.is_empty(),
-        Err(_) => false,
+impl Pack for Vec<Address> {
+    fn pack(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for addr in self {
+            bytes.extend_from_slice(&[0u8; 12]);
+            bytes.extend_from_slice(addr.as_slice());
+        }
+        bytes
     }
 }
 
-#[entrypoint]
-pub fn handle() -> Result<Vec<u8>, Vec<u8>> {
-    let sender = msg::sender();
-    let input_data = msg::load();
-
-    if input_data.len() < 52 {
-        panic("Input data too short");
+impl Pack for Vec<U256> {
+    fn pack(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for amt in self {
+            bytes.extend_from_slice(&amt.to_be_bytes::<32>());
+        }
+        bytes
     }
-
-    let token = Address::from_slice(&input_data[0..20]);
-    let num_recipients = match U256::from_be_slice(&input_data[20..52]).try_into() {
-        Ok(n) if n > 0 && n < MAX_RECIPIENTS => n,
-        _ => panic("Invalid number of recipients"),
-    };
-
-    let mut offset = 52;
-    let mut recipients = Vec::with_capacity(num_recipients as usize);
-    let mut amounts = Vec::with_capacity(num_recipients as usize);
-    let mut total = U256::ZERO;
-
-    for _ in 0..num_recipients {
-        if offset + 52 > input_data.len() {
-            panic("Malformed input data");
-        }
-
-        let addr = Address::from_slice(&input_data[offset..offset + 20]);
-        let amt = U256::from_be_slice(&input_data[offset + 20..offset + 52]);
-
-        // 🔐 Safety Check
-        if addr.is_zero() {
-            panic("Zero address in recipients");
-        }
-        if amt < MIN_AMOUNT && amt > U256::ZERO {
-            panic("Amount below minimum");
-        }
-        if amt.is_zero() {
-            panic("Zero amount in recipients");
-        }
-
-        recipients.push(addr);
-        amounts.push(amt);
-        total += amt;
-        offset += 52;
-    }
-
-    for (i, (&recipient, &amount)) in recipients.iter().zip(amounts.iter()).enumerate() {
-        if !safe_transfer(token, recipient, amount) {
-            panic(&format!("Transfer failed to {}", &recipient));
-        }
-    }
-
-    let event = BatchSent {
-        sender,
-        token,
-        recipients,
-        amounts,
-        total,
-    };
-    evm::log(&event);
-
-    Ok(b"OK".to_vec())
 }
-
-#[cfg(all(target_arch = "wasm32", not(test)))]
-mod wasm_entry_point {
-    use super::*;
-
-    #[no_mangle]
-    extern "C" fn call() {
-        std::panic::set_hook(Box::new(|_| {}));
-        match super::handle() {
-            Ok(output) => msg::reply(&output, 0),
-            Err(revert) => msg::revert(&revert),
-        }
-    }
-
-    #[no_mangle]
-    extern "C" fn deploy() {}
-}
-
