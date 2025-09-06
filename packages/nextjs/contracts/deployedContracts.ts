@@ -4,6 +4,75 @@
  */
 import { GenericContractsDeclaration } from "../utils/scaffold-eth/contract";
 
-const deployedContracts = {} as const;
+const deployedContracts = {
+  "421614": {
+    "your-contract": {
+      address: "0xa763c15ac052e129bff78f9cbb30456f85d7ca64",
+      txHash:
+        "0x63d711d9e58bfb08aa0e05ff4ee59e1eb0e1e4af799e04b94b09ce6ad3761f47",
+      abi: [
+        {
+          inputs: [
+            {
+              internalType: "address",
+              name: "token",
+              type: "address",
+            },
+            {
+              internalType: "address[]",
+              name: "recipients",
+              type: "address[]",
+            },
+            {
+              internalType: "uint256[]",
+              name: "amounts",
+              type: "uint256[]",
+            },
+          ],
+          name: "transferBatch",
+          outputs: [],
+          stateMutability: "nonpayable",
+          type: "function",
+        },
+      ],
+    },
+    MultiSender: {
+      address: "0x1f7fdc2edc8fbebd8ab2d39ddcc224e5163e50a9",
+      txHash:
+        "0x21c24ce4d28711c516d610c58f678eaeea9e996ad0f937b526422b88bdcfa5ba",
+      abi: [
+        {
+          inputs: [
+            {
+              internalType: "address",
+              name: "token",
+              type: "address",
+            },
+            {
+              internalType: "address[]",
+              name: "recipients",
+              type: "address[]",
+            },
+            {
+              internalType: "uint256[]",
+              name: "amounts",
+              type: "uint256[]",
+            },
+          ],
+          name: "transferBatch",
+          outputs: [
+            {
+              internalType: "uint256",
+              name: "",
+              type: "uint256",
+            },
+          ],
+          stateMutability: "nonpayable",
+          type: "function",
+        },
+      ],
+    },
+  },
+} as const;
 
 export default deployedContracts satisfies GenericContractsDeclaration;
